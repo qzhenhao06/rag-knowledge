@@ -61,86 +61,66 @@
 
 ## 系统架构
 
-系统按「前端 → 接口与鉴权 → 离线建库 / 在线问答 → 数据存储」分层。离线侧把原始资料整理为知识 CSV，经切块、向量化写入 Chroma；在线侧由 FastAPI 校验 JWT 与会话归属后，ChatService 用 LCEL 串联混合检索、精排、Prompt 与模型，SSE 逐段返回回答，完整输出后才保存到 MySQL。
+下图展示资料整理、离线建库、检索问答及会话保存的主要处理步骤。
 
 ```mermaid
 flowchart TB
-    subgraph Frontend["① 前端层 · Vue 3 + Element Plus"]
-        UI["Login.vue / Chat.vue<br/>注册 · 登录 · 提问 · 历史会话"]
-    end
+    UI["前端层<br/>Vue 3 + Element Plus<br/>Login.vue / Chat.vue"]
+    API["接口层<br/>FastAPI · main.py<br/>用户 / 聊天 / 历史路由"]
+    AUTH["身份验证<br/>AuthUtil + JWTUtil"]
+    USER["用户服务<br/>UsersService + UsersDao<br/>注册、bcrypt、登录"]
+    HISTORY["历史服务<br/>HistoryService + HistoryDao<br/>读取当前用户的会话"]
+    CHAT["问答编排<br/>ChatService · LangChain LCEL"]
+    HYBRID["混合检索<br/>HybridRetriever<br/>向量 Top 10 + BM25 Top 10 + RRF"]
+    RERANK["精排<br/>BGE Reranker · Top 3"]
+    PROMPT["HR Prompt<br/>当前问题 + 历史对话 + 检索资料"]
+    QWEN["云端 Qwen<br/>正常使用"]
+    OLLAMA["本地 Ollama<br/>qwen3:1.7b · 故障兜底"]
+    SSE["流式回答<br/>ChatController · SSE"]
+    SAVE["保存完整问答<br/>ChatDao"]
+    MYSQL[("MySQL<br/>users + history")]
+    CHROMA[("ChromaDB<br/>hr_rag · 知识片段向量索引")]
+    RAW["HR 原始资料<br/>PDF + DOCX + Markdown"]
+    CSV["正式知识 CSV<br/>整理后的知识条目"]
+    BUILD["离线建库<br/>TextSplit + Embedding + HRDataBuild"]
 
-    subgraph FastAPI["② 接口与鉴权层 · FastAPI"]
-        API["main.py<br/>/users · /chat · /history 路由"]
-        AUTH["AuthUtil + JWTUtil<br/>校验 Token 与会话归属"]
-        USER["UsersService + UsersDao<br/>注册 · bcrypt · 登录"]
-        HISTORY["HistoryService + HistoryDao<br/>读取当前用户会话"]
-        API -->|校验 Token| AUTH
-        API -->|注册 / 登录| USER
-        API -->|按 historyId 读取历史| HISTORY
-    end
-
-    subgraph Offline["③ 离线知识库构建"]
-        RAW["HR 原始资料<br/>PDF + DOCX + Markdown"] -.->|Loader 读取、人工核对整理| CSV["正式知识 CSV<br/>整理后的知识条目"]
-        CSV --> BUILD["TextSplit + Embedding<br/>HRDataBuild"]
-    end
-
-    subgraph RAG["④ 在线问答链路 · ChatService（LCEL）"]
-        CHAT["问答编排"]
-        HYBRID["混合检索 · HybridRetriever<br/>向量 Top 10 + BM25 Top 10 + RRF"]
-        RERANK["精排 · BGE Reranker<br/>Top 3"]
-        PROMPT["HR Prompt<br/>当前问题 + 历史对话 + 检索资料"]
-        QWEN["云端 Qwen · 正常使用"]:::model
-        OLLAMA["本地 Ollama qwen3:1.7b · 故障兜底"]:::fallback
-        SSE["流式回答 · ChatController · SSE"]:::done
-        CHAT -->|当前问题| HYBRID
-        HYBRID -->|RRF Top 10| RERANK
-        RERANK -->|Top 3 Document| PROMPT
-        CHAT -->|格式化历史| PROMPT
-        PROMPT --> QWEN
-        QWEN -.->|首次有效输出前发生指定故障| OLLAMA
-        QWEN -->|正常生成| SSE
-        OLLAMA -->|兜底生成| SSE
-    end
-
-    subgraph Storage["⑤ 数据存储"]
-        MYSQL[("MySQL<br/>users + history")]:::memory
-        CHROMA[("ChromaDB<br/>hr_rag · 知识片段向量索引")]:::memory
-    end
-
-    UI -->|注册 / 登录 / 提问| API
-    API -->|当前问题 + 历史| CHAT
+    UI -->|"注册、登录、提问"| API
+    API -->|"校验 Token"| AUTH
+    API -->|"注册 / 登录"| USER
     USER --> MYSQL
+    API -->|"根据 historyId 读取历史"| HISTORY
     HISTORY --> MYSQL
-    BUILD --> CHROMA
-    CHROMA -->|同一批 Chunk 供两路检索| HYBRID
-    SSE -->|逐段显示回答| UI
-    SSE -->|回答完整成功后| SAVE["保存完整问答 · ChatDao"]:::done
+    API -->|"当前问题 + 历史"| CHAT
+
+    CHAT -->|"当前问题"| HYBRID
+    CHROMA -->|"同一批 Chunk 供两路检索"| HYBRID
+    HYBRID -->|"RRF Top 10"| RERANK
+    RERANK -->|"Top 3 Document"| PROMPT
+    CHAT -->|"格式化历史"| PROMPT
+
+    PROMPT --> QWEN
+    QWEN -.->|"首次有效输出前发生指定故障"| OLLAMA
+    QWEN -->|"正常生成"| SSE
+    OLLAMA -->|"兜底生成"| SSE
+    SSE -->|"逐段显示回答"| UI
+    SSE -->|"回答完整成功后"| SAVE
     SAVE --> MYSQL
-    SAVE -->|发送 DONE 和根 historyId| UI
+    SAVE -->|"发送 DONE 和根 historyId"| UI
+
+    RAW -.->|"Loader 读取、人工核对整理"| CSV
+    CSV --> BUILD
+    BUILD --> CHROMA
 
     classDef layer fill:#eef2ff,stroke:#4f46e5,color:#172554,stroke-width:2px
     classDef model fill:#ecfdf5,stroke:#059669,color:#064e3b,stroke-width:2px
     classDef data fill:#effcf6,stroke:#059669,color:#064e3b,stroke-width:2px
     classDef source fill:#f8fafc,stroke:#64748b,color:#334155
-    classDef done fill:#d4edda,stroke:#28a745,color:#155724
-    classDef memory fill:#cce5ff,stroke:#004085,color:#004085
-    classDef fallback fill:#fff3cd,stroke:#ffc107,stroke-dasharray:5 5,color:#856404
 
-    class UI,API,AUTH,USER,HISTORY,CHAT,HYBRID,RERANK,PROMPT,SAVE,BUILD layer
-    class QWEN model
-    class MYSQL,CHROMA memory
+    class UI,API,AUTH,USER,HISTORY,CHAT,HYBRID,RERANK,PROMPT,SSE,SAVE,BUILD layer
+    class QWEN,OLLAMA model
+    class MYSQL,CHROMA data
     class RAW,CSV source
 ```
-
-图例说明：
-
-- 蓝色：接口层与业务编排模块
-- 绿色：大模型服务
-- 浅蓝：数据存储模块
-- 黄色虚线：异常时的本地降级链路
-- 灰白色：离线资料与知识表
-
-> 检索与生成链路在 `RAG_Hr/chat/service/ChatService.py`；离线建库脚本位于 `RAG_Hr/create_data/`。
 
 ## 核心实现细节
 
